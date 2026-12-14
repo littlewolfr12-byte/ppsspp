@@ -2,6 +2,15 @@ name: APK Lego Batman (depuracao)
 
 on:
   workflow_dispatch:
+    inputs:
+      abi:
+        description: 'Arquitetura do aparelho (a maioria dos celulares atuais e arm64-v8a)'
+        type: choice
+        default: arm64-v8a
+        options:
+          - arm64-v8a
+          - armeabi-v7a
+          - x86_64
 
 permissions:
   contents: write
@@ -16,6 +25,7 @@ jobs:
     timeout-minutes: 120
     env:
       GH_TOKEN: ${{ github.token }}
+      ABI: ${{ github.event.inputs.abi }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -44,37 +54,62 @@ jobs:
           sed -i 's/applicationId = "org.ppsspp.ppsspp"/applicationId = "org.ppsspp.ppsspp.legobatman"/' android/build.gradle.kts
           grep -n 'applicationId' android/build.gradle.kts
 
-      - name: Compilar APK (NormalOptimized, so arm64)
+      - name: Compilar APK (NormalOptimized)
         shell: bash
         run: |
+          echo "ABI escolhida: $ABI"
           chmod +x ./gradlew
-          ./gradlew assembleNormalOptimized -Pandroid.injected.build.abi=arm64-v8a --stacktrace
+          ./gradlew assembleNormalOptimized -Pandroid.injected.build.abi=$ABI --stacktrace
 
-      - name: Juntar o APK
+      - name: Juntar e verificar o APK
         shell: bash
         run: |
-          find . -name "*.apk" -not -path "*/node_modules/*"
-          mkdir -p saida
-          apk=$(find android/build -name "*.apk" | head -1)
+          echo "--- todos os APKs encontrados"
+          find . -name "*.apk" -exec ls -l {} \;
+          dir=android/build/outputs/apk/normal/optimized
+          echo "--- pasta de saida"
+          ls -l "$dir" || true
+          apk=$(ls "$dir"/*.apk 2>/dev/null | head -1 || true)
           if [ -z "$apk" ]; then
-            echo "::error::Nenhum APK foi gerado"
+            echo "::error::Nenhum APK em $dir"
             exit 1
           fi
-          cp "$apk" saida/ppsspp-legobatman.apk
+          echo "APK escolhido: $apk"
+
+          sdk="${ANDROID_HOME:-$ANDROID_SDK_ROOT}"
+          bt=$(ls -d "$sdk"/build-tools/* | sort -V | tail -1)
+          echo "build-tools: $bt"
+
+          echo "--- integridade do zip"
+          unzip -tq "$apk"
+          echo "--- bibliotecas nativas dentro do APK"
+          unzip -l "$apk" | grep -E 'lib/' | head -20 || true
+          echo "--- assinatura"
+          "$bt/apksigner" verify --verbose --print-certs "$apk"
+          echo "--- informacoes do pacote"
+          "$bt/aapt2" dump badging "$apk" | grep -E "^(package|sdkVersion|targetSdkVersion|native-code)" || true
+
+          mkdir -p saida
+          cp "$apk" "saida/ppsspp-legobatman-$ABI.apk"
           ls -l saida
+          sha256sum "saida/ppsspp-legobatman-$ABI.apk" | tee saida/sha256.txt
+          stat -c '%s' "saida/ppsspp-legobatman-$ABI.apk" > saida/tamanho_bytes.txt
+          cat saida/tamanho_bytes.txt
 
       - name: Publicar como release (baixa direto no celular)
         shell: bash
         run: |
           tag="apk-${{ github.run_number }}"
-          gh release create "$tag" saida/ppsspp-legobatman.apk \
+          size=$(cat saida/tamanho_bytes.txt)
+          sha=$(cut -d' ' -f1 saida/sha256.txt)
+          gh release create "$tag" "saida/ppsspp-legobatman-$ABI.apk" \
             --target "${{ github.sha }}" \
             --prerelease \
-            --title "APK de depuracao #${{ github.run_number }}" \
-            --notes "Fork do PPSSPP para depuracao do projeto LEGO Batman PSP."
+            --title "APK de depuracao #${{ github.run_number }} ($ABI)" \
+            --notes "Fork do PPSSPP para depuracao do projeto LEGO Batman PSP. Arquitetura: $ABI. Tamanho: $size bytes. SHA-256: $sha"
 
       - name: Guardar tambem como artefato
         uses: actions/upload-artifact@v4
         with:
-          name: apk-legobatman
+          name: apk-legobatman-${{ github.event.inputs.abi }}
           path: saida/
