@@ -48,30 +48,34 @@ jobs:
           java-version: '17'
           cache: gradle
 
-      - name: Usar outro nome de pacote (nao conflita com outros PPSSPP)
+      - name: Ajustar nome do pacote e arquitetura no build.gradle
         shell: bash
         run: |
           sed -i 's/applicationId = "org.ppsspp.ppsspp"/applicationId = "org.ppsspp.ppsspp.legobatman"/' android/build.gradle.kts
+          sed -i "s/listOf(\"armeabi-v7a\", \"arm64-v8a\", \"x86_64\")/listOf(\"$ABI\")/g" android/build.gradle.kts
           grep -n 'applicationId' android/build.gradle.kts
+          grep -n 'abiFilters' android/build.gradle.kts
 
       - name: Compilar APK (NormalOptimized)
         shell: bash
         run: |
           echo "ABI escolhida: $ABI"
           chmod +x ./gradlew
-          ./gradlew assembleNormalOptimized -Pandroid.injected.build.abi=$ABI --stacktrace
+          ./gradlew assembleNormalOptimized --stacktrace
 
-      - name: Juntar e verificar o APK
+      - name: Juntar, assinar e verificar o APK
         shell: bash
         run: |
           echo "--- todos os APKs encontrados"
           find . -name "*.apk" -exec ls -l {} \;
-          dir=android/build/outputs/apk/normal/optimized
-          echo "--- pasta de saida"
-          ls -l "$dir" || true
-          apk=$(ls "$dir"/*.apk 2>/dev/null | head -1 || true)
+
+          apk=$(ls android/build/outputs/apk/normal/optimized/*.apk 2>/dev/null | head -1 || true)
           if [ -z "$apk" ]; then
-            echo "::error::Nenhum APK em $dir"
+            echo "Nao achei em outputs, procurando em intermediates"
+            apk=$(find android/build -name "*normal-optimized*.apk" | head -1 || true)
+          fi
+          if [ -z "$apk" ]; then
+            echo "::error::Nenhum APK foi gerado"
             exit 1
           fi
           echo "APK escolhido: $apk"
@@ -84,13 +88,29 @@ jobs:
           unzip -tq "$apk"
           echo "--- bibliotecas nativas dentro do APK"
           unzip -l "$apk" | grep -E 'lib/' | head -20 || true
-          echo "--- assinatura"
-          "$bt/apksigner" verify --verbose --print-certs "$apk"
+
+          echo "--- assinatura original"
+          if "$bt/apksigner" verify --verbose "$apk"; then
+            echo "APK ja esta assinado corretamente"
+            final="$apk"
+          else
+            echo "APK sem assinatura valida: alinhando e assinando com a chave de depuracao do projeto"
+            "$bt/zipalign" -f -p 4 "$apk" /tmp/alinhado.apk
+            "$bt/apksigner" sign \
+              --ks android/debug.keystore \
+              --ks-pass pass:android \
+              --key-pass pass:android \
+              --ks-key-alias androiddebugkey \
+              --out /tmp/assinado.apk /tmp/alinhado.apk
+            "$bt/apksigner" verify --verbose --print-certs /tmp/assinado.apk
+            final=/tmp/assinado.apk
+          fi
+
           echo "--- informacoes do pacote"
-          "$bt/aapt2" dump badging "$apk" | grep -E "^(package|sdkVersion|targetSdkVersion|native-code)" || true
+          "$bt/aapt2" dump badging "$final" | grep -E "^(package|sdkVersion|targetSdkVersion|native-code)" || true
 
           mkdir -p saida
-          cp "$apk" "saida/ppsspp-legobatman-$ABI.apk"
+          cp "$final" "saida/ppsspp-legobatman-$ABI.apk"
           ls -l saida
           sha256sum "saida/ppsspp-legobatman-$ABI.apk" | tee saida/sha256.txt
           stat -c '%s' "saida/ppsspp-legobatman-$ABI.apk" > saida/tamanho_bytes.txt
